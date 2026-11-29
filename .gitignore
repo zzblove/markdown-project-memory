@@ -2,6 +2,8 @@
 memory/.index.sqlite
 memory/.index.sqlite-*
 memory/.write.lock
+memory/.maintenance.lock
+memory/.maintenance-state.json
 
 # 本地凭据和环境
 .mem_api_key

@@ -440,6 +440,176 @@ class MemoryTests(unittest.TestCase):
             'supersedes: '+json.dumps([old],ensure_ascii=False)),encoding='utf-8')
         self.assertEqual(self.mem.documents()[new]['supersedes'], [old])
 
+    def test_correction_replaces_multiple_sources_and_retry_reuses_result(self):
+        first = self.add('One part.', title='Cache, deployment')
+        second = self.add('Another part.', title='Cache rollout')
+        old_refs = json.dumps([second, first])
+        new = self.add('The complete account.', kind='correction', supersedes=old_refs)
+        retry = self.add('The complete account.', kind='correction', supersedes=json.dumps([first, second]))
+        docs = self.mem.documents()
+        self.assertEqual(new, retry)
+        self.assertEqual(docs[new]['supersedes'], sorted([first, second]))
+        self.assertEqual(self.mem.eligible(docs), {new})
+        self.assertIn('One part.', docs[first]['body'])
+        self.assertTrue(all(docs[ref]['status']=='outdated' for ref in (first, second)))
+
+    def test_maintenance_schedules_preview_then_applies_through_chat_endpoint(self):
+        first = self.add('Production switched on Tuesday.', title='Rollout', scope='production')
+        second = self.add('Production was tested on Wednesday.', title='Rollout test', scope='production')
+        other = self.add('Test still uses A.', title='Rollout', scope='testing')
+        decision = self.add('Decision rationale.', title='Rollout', kind='decision', scope='production')
+        source_path = self.mem.memory_path(first)
+        source_path.write_bytes(b'\xef\xbb\xbf'+source_path.read_bytes().replace(b'\n', b'\r\n'))
+        original_body = source_path.read_bytes().split(b'\r\n---\r\n', 1)[1]
+        requests = []
+        responses = [
+            {'merges': [{'ids': [1, 2], 'title': 'Production rollout', 'summary': 'Switched and tested',
+                         'body': 'Production switched on Tuesday and was tested on Wednesday.'}]},
+            {'approved': True},
+        ]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                requests.append((self.path, self.headers.get('Authorization'), data))
+                reply = {'choices': [{'message': {'content': json.dumps(responses[(len(requests)-1) % 2])}}]}
+                body = json.dumps(reply).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        path = self.root/'memory/.maintenance.json'
+        config = dict(enabled=True, mode='preview', interval_hours=24, model='test-model',
+                      base_url=f'http://127.0.0.1:{server.server_port}/v1')
+        path.write_text(json.dumps(config), encoding='utf-8')
+        with mock.patch.dict(os.environ, {'MEMORY_MAINTENANCE_API_KEY': 'test-only'}):
+            _, preview, _ = self.capture(self.mem.cmd_maintain)
+            self.assertIn('Production rollout', preview)
+            self.assertEqual(self.mem.eligible(self.mem.documents()), {first, second, other, decision})
+            _, waiting, _ = self.capture(self.mem.cmd_maintain)
+            self.assertIn('下次整理', waiting)
+            self.assertEqual(len(requests), 2)
+            state_path = self.root/'memory/.maintenance-state.json'
+            due = json.loads(state_path.read_text(encoding='utf-8'))['next_due']
+            with mock.patch.object(self.mem.time, 'time', return_value=due+1):
+                _, repeated, _ = self.capture(self.mem.cmd_maintain)
+            self.assertIn('模型请求 0 次', repeated)
+            self.assertIn('省下 2 次请求', repeated)
+            config['mode'] = 'apply'
+            path.write_text(json.dumps(config), encoding='utf-8')
+            self.capture(self.mem.cmd_maintain)
+            self.capture(self.mem.cmd_maintain)
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(all(req[0]=='/v1/chat/completions' and req[1]=='Bearer test-only' for req in requests))
+        self.assertEqual(requests[0][2]['model'], 'test-model')
+        self.assertNotIn('Test still uses A', requests[0][2]['messages'][1]['content'])
+        docs = self.mem.documents()
+        self.assertEqual(len(docs), 5)
+        merged = (set(docs)-{first, second, other, decision}).pop()
+        self.assertEqual(self.mem.eligible(docs), {merged, other, decision})
+        self.assertEqual(docs[merged]['supersedes'], sorted([first, second]))
+        self.assertEqual(docs[merged]['scope'], 'production')
+        self.assertFalse(docs[merged]['verified_at'])
+        self.assertTrue(source_path.read_bytes().startswith(b'\xef\xbb\xbf'))
+        self.assertEqual(source_path.read_bytes().split(b'\r\n---\r\n', 1)[1], original_body)
+
+    def test_maintenance_inherits_global_model_settings_only_for_opted_in_projects(self):
+        project = self.root/'memory/.maintenance.json'
+        defaults = self.root/'account/maintenance.json'
+        defaults.parent.mkdir()
+        base = dict(base_url='http://127.0.0.1:1234/v1', model='global-model')
+        defaults.write_text(json.dumps(base), encoding='utf-8')
+        with mock.patch.object(self.mem, 'MAINTENANCE_DEFAULTS_PATH', defaults):
+            self.assertIsNone(self.mem.maintenance_settings())
+            project.write_text('{"enabled": false}', encoding='utf-8')
+            self.assertIsNone(self.mem.maintenance_settings())
+            project.write_text('{"enabled": true}', encoding='utf-8')
+            self.assertEqual(self.mem.maintenance_settings(),
+                             dict(enabled=True, mode='preview', time_of_day='23:00', **base))
+            project.write_text('{"enabled": true, "model": "custom", "base_url": ""}', encoding='utf-8')
+            settings = self.mem.maintenance_settings()
+            self.assertEqual(settings['model'], 'custom')
+            self.assertEqual(settings['base_url'], base['base_url'])
+
+    def test_nightly_maintenance_uses_utc_plus_8_and_persists_the_calendar_day(self):
+        path = self.root/'memory/.maintenance.json'
+        config = dict(enabled=True, model='test-model', base_url='http://127.0.0.1:1234/v1')
+        path.write_text(json.dumps(config), encoding='utf-8')
+        self.assertEqual(self.mem.maintenance_settings()['time_of_day'], '23:00')
+
+        def run_at(utc, force=False):
+            timestamp = self.mem.dt.datetime.fromisoformat(utc).timestamp()
+            with mock.patch.object(self.mem.time, 'time', return_value=timestamp):
+                _, output, _ = self.capture(self.mem.cmd_maintain, run_now=force)
+            return output
+
+        with mock.patch.object(self.mem, 'maintenance_proposals', return_value=[]) as scan:
+            self.assertIn('2026-11-29T23:00:00+08:00', run_at('2026-11-29T14:59:00+00:00'))
+            scan.assert_not_called()
+            run_at('2026-11-29T14:59:00+00:00', force=True)
+            run_at('2026-11-29T15:00:00+00:00')
+            self.assertEqual(scan.call_count, 2)
+            self.assertIn('2026-11-30T23:00:00+08:00', run_at('2026-11-29T15:10:00+00:00'))
+            self.assertIn('2026-11-30T23:00:00+08:00', run_at('2026-11-29T16:00:00+00:00'))
+            self.assertEqual(scan.call_count, 2)
+            run_at('2026-11-30T15:00:00+00:00')
+            self.assertEqual(scan.call_count, 3)
+
+    def test_maintenance_caches_empty_batches_and_only_reruns_changed_batches(self):
+        sources = [self.add(f'Part {i}.', title=f'Note {i:02d}') for i in range(10)]
+        settings = dict(mode='preview', time_of_day='23:00', model='test-model',
+                        base_url='http://127.0.0.1:1234/v1')
+        with mock.patch.object(self.mem, 'maintenance_chat', return_value={'merges': []}) as chat:
+            self.capture(self.mem.run_maintenance, settings, True, False)
+            self.assertEqual(chat.call_count, 2)
+            _, repeated, _ = self.capture(self.mem.run_maintenance, settings, True, False)
+            self.assertEqual(chat.call_count, 2)
+            self.assertIn('缓存命中 2 个批次', repeated)
+            target = self.mem.memory_path(sources[0])
+            target.write_bytes(target.read_bytes()+b'\nUpdated note.\n')
+            _, changed, _ = self.capture(self.mem.run_maintenance, settings, True, False)
+            self.assertEqual(chat.call_count, 3)
+            self.assertIn('模型请求 1 次', changed)
+            self.capture(self.mem.run_maintenance, settings, True, False, refresh=True)
+            self.assertEqual(chat.call_count, 5)
+            self.capture(self.mem.run_maintenance, {**settings, 'model': 'another-model'}, True, False)
+            self.assertEqual(chat.call_count, 7)
+
+    def test_maintenance_rejects_invalid_or_changed_sources_without_publishing(self):
+        first = self.add('Part one.', title='A')
+        second = self.add('Part two.', title='B')
+        settings = dict(mode='apply', interval_hours=24, model='test-model',
+                        base_url='http://127.0.0.1:1234/v1')
+        proposal = {'merges': [{'ids': [1, 2], 'title': 'Review', 'summary': 'Summary', 'body': 'Both parts.'}]}
+        with mock.patch.object(self.mem, 'maintenance_chat', return_value={'merges': [{'ids': [1, 3]}]}):
+            with self.assertRaisesRegex(RuntimeError, '记忆来源'):
+                self.capture(self.mem.run_maintenance, settings, True, False)
+        with mock.patch.object(self.mem, 'maintenance_chat', side_effect=[proposal, {'approved': False}]):
+            self.capture(self.mem.run_maintenance, settings, True, False)
+
+        def change_source(_, instruction, __):
+            if instruction == self.mem.MAINTENANCE_REVIEW:
+                path = self.mem.memory_path(first)
+                path.write_bytes(path.read_bytes()+b'Updated concurrently.\n')
+                return {'approved': True}
+            return proposal
+
+        with mock.patch.object(self.mem, 'maintenance_chat', side_effect=change_source):
+            _, output, _ = self.capture(self.mem.run_maintenance, settings, True, False, refresh=True)
+        self.assertIn('发生变化', output)
+        docs = self.mem.documents()
+        self.assertEqual(set(docs), {first, second})
+        self.assertEqual(self.mem.eligible(docs), {first, second})
+
     def test_shared_directory_has_stable_keys_across_project_roots(self):
         shared = self.root / 'shared'
         modules = []

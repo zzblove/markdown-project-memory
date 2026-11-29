@@ -29,6 +29,7 @@
 
 ### 维护
 - 每月一次；或记忆超过 80 文件、index.md 超过 60 行时运行 `python scripts/mem.py outdated`，以 updated（无则 date）计算阈值。
+- 项目可在 `memory/.maintenance.json` 启用定期 LLM 整理。`python scripts/mem.py maintain --watch` 默认每天东八区 23:00 运行，`preview` 输出经审核的草稿，`apply` 发布合并记录并保留被取代的原文。
 - 用 `audit` 检查摘要、范围、依据缺失。`annotate <路径> --summary ... --scope ... --source ...` 默认仅预览；确认后加 `--apply --expected-hash <预览哈希>`，冲突时重新读取。保留正文、原日期和未知元数据；只在真正核实事实后填写 verified_at。
 - 用 `eval <问题集.json> --report <memory/外的报告.json>` 验证真实问题，默认 local，不自动建云端索引。标签须含原文摘录与正文哈希；私有问题与报告留在本机。无答案仍出现候选要单独检查，不能只看命中率。
 - 合并同主题（保留演进）→ 标记 outdated → 仅删除临时内容或已有完整更正替代的错误内容；决策不删。

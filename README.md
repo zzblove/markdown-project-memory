@@ -88,7 +88,7 @@ python scripts/mem.py search "部署方案" --include-outdated
 
 更正会将旧条目标记为 `outdated`，保留正文并建立替代关系。默认检索有效条目，`--include-outdated` 可查看历史。
 
-新引用统一保存为 `memory/facts/...` 等记忆键，相对于实际记忆目录，跨工作目录共享时保持相同身份。单个 `supersedes` 路径不会按逗号拆分；手写多个目标使用 JSON 数组。相同更正可复用；目标已被另一条更正替代时，工具会给出当前条目路径，应先读取最新结论再更正。绝对路径必须留在记忆目录内。
+新引用统一保存为 `memory/facts/...` 等记忆键，相对于实际记忆目录，跨工作目录共享时保持相同身份。`--supersedes` 接受单个路径或 JSON 路径数组，路径里的逗号按原样保留。相同更正可复用；目标已被另一条更正替代时，工具会给出当前条目路径，应先读取最新结论再更正。绝对路径必须留在记忆目录内。
 
 ## Codex 主控与外部子智能体
 
@@ -176,6 +176,47 @@ python scripts/mem.py search "部署环境" --no-rerank
 请求进行中有其他 agent 修改记忆时，旧重排结果被丢弃，重新融合最新 Markdown 与仍有效的向量；无需重复调用查询嵌入，也不会返回变化文件的旧片段。所有 agent 默认共享同一目录中的有效知识，scope 只用于明确环境/模块条件。
 
 完全离线维护可运行 `python scripts/mem.py reindex --local`。它初始化缓存，并为嵌入输入未变化的文件复用已有向量（例如只补来源）；需要新嵌入的文件继续等待，不删除已有向量、不调用 API。恢复接口后执行普通 `reindex`，只生成实际变化的输入；`--force` 和 `--local` 不能同时使用。
+
+## 定期整理零散记忆
+
+在用户主目录的 `~/.markdown-project-memory/maintenance.json` 配置一次默认模型。该文件供同一用户运行的各项目复用。
+
+```json
+{
+  "base_url": "http://127.0.0.1:8000/v1",
+  "model": "your-chat-model"
+}
+```
+
+在要启用整理的项目中，创建 `memory/.maintenance.json`。如果配置了 `MEMORY_DIR`，应将项目配置放在该目录。
+
+```json
+{
+  "enabled": true,
+  "mode": "preview",
+  "time_of_day": "23:00"
+}
+```
+
+项目可以填写 `base_url` 或 `model` 覆盖相应的全局值。项目没有启用时，全局模型配置不会触发整理。其他项目需要使用支持 `maintain` 的新版脚本。可从本工具仓库执行 `python scripts/mem.py init <项目根目录>` 更新项目内的脚本和共享记忆协议。
+
+整理命令向 `base_url` 下的 `/chat/completions` 发送聊天请求，从响应的 `choices[0].message.content` 读取结果。远程服务使用 HTTPS，本机服务可以使用 HTTP。如果服务需要 Bearer 凭据，通过进程环境变量 `MEMORY_MAINTENANCE_API_KEY` 提供。整理时会将候选记忆原文发送给配置的服务，私有项目可使用本机模型。
+
+```sh
+# 立即预览，检查草稿和来源
+python scripts/mem.py maintain --now
+
+# 启动常驻整理，默认每天东八区 23:00 执行
+python scripts/mem.py maintain --watch
+```
+
+`time_of_day` 使用东八区（UTC+08:00）的 24 小时制，默认是 `23:00`。在当天设定时间到达后执行一次，重启会沿用当天的执行记录。`--now` 可以立即运行，在设定时间以前手动运行仍会保留当晚的自动运行。原有 `interval_hours` 配置仍支持，可删除它并改用 `time_of_day`。
+
+调好预览效果后，将 `mode` 改成 `apply` 即可定时自动写入。保持常驻进程运行，或让系统计划任务从项目根定期调用 `python scripts/mem.py maintain`，由命令按东八区时间判断是否该执行。`enabled: false` 会停止整理。
+
+整理按类型和 `scope` 分批扫描有效的 `fact` 与 `howto`，模型先生成草稿，再用一次独立请求核对原文。单条超过 6000 字符的记录留给手动维护。写入前会核对来源是否仍有效且原文哈希未变化。合并稿记录 `supersedes` 和来源路径，原文保留为历史，技术决策和已有的更正记录由维护者处理。写入后运行本地索引维护，新记录需要向量时可再运行 `reindex`。
+
+整理使用稳定的批次顺序，并在本地 SQLite 中单独缓存已完成的批次结果，包括没有可合并条目的批次。模型地址、模型名、提示词或批次内来源内容变化时才重算该批次。预览与自动写入共用结果，写入时仍核对原文哈希。缓存最多保存 512 个批次，压缩数据总量最多 1 MiB。运行结束会显示实际模型请求、命中批次和省下的请求数。需要重新判断时可以运行 `python scripts/mem.py maintain --now --refresh`。
 
 ## 旧记忆整理与真实问题评测
 
