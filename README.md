@@ -1,6 +1,6 @@
 # Markdown 项目共享记忆
 
-用 Markdown 保存项目的长期结论，让同一项目中的 AI agent 能检索、核对和补充已有知识。Markdown 是事实源，SQLite 只保存可重建的检索与 API 响应缓存。工具版本为 `2.4.0`，仅依赖 Python 标准库。具名时区需要系统 IANA 时区数据；Windows 环境缺少时可安装 `tzdata`。
+用 Markdown 保存项目的长期结论，让同一项目中的 AI agent 能检索、核对和补充已有知识。Markdown 是事实源，SQLite 只保存可重建的检索与 API 响应缓存。工具版本为 `2.5.0`，仅依赖 Python 标准库。具名时区需要系统 IANA 时区数据；Windows 环境缺少时可安装 `tzdata`。
 
 适合记录技术决策、环境约束和解决复杂问题的完整步骤。它不自动保存聊天全文；agent 按 `AGENTS.md` 协议主动读写。不同机器或 worktree 通过 Git 同步 Markdown，各自重建检索缓存。
 
@@ -10,6 +10,7 @@
 AGENTS.md                 agent 的读取、核对、写入和维护协议
 scripts/mem.py            命令行工具
 memory/index.md           可直接阅读的记忆目录
+memory/.digests/          可选的分层导航摘要（L2/L3 与来源哈希清单，可随 Git 同步，不取代原文）
 memory/decisions/         技术决策与被否方案
 memory/facts/             已核实的环境事实
 memory/howto/             有效的解决步骤
@@ -108,7 +109,7 @@ python "<派工工具目录>/runner.py" run researcher --task-file "<绝对任�
 
 JSON 包保留完整原文、原文件 SHA-256、项目根与记忆目录，不包含索引缓存或凭据。主控应检查包中原文适合提供给所选外部模型；导出不会自动搜索，也不会自动调用模型。哈希只核对文件新鲜度，不证明历史结论仍正确。所有任务文件与包都属于临时交接材料，不进入长期记忆检索。
 
-派工入口拒绝项目根、记忆目录不符，以及原文或哈希变化的包；运行结束返回 `memory_handoff.changed_during_run`，非空时由主控重新核验受影响结论。检查覆盖所选条目，未监控整个记忆库，也不保证运行中的上下文实时更新。跨 worktree 或项目共享仍须显式设置同一个绝对 `MEMORY_DIR`，不会因为入口位于 D 盘而使用 D 盘项目的记忆。
+派工入口拒绝项目根、记忆目录不符，以及原文或哈希变化的包；运行结束返回 `memory_handoff.changed_during_run`，非空时由主控重新核验受影响结论。检查覆盖所选条目，未监控整个记忆库，也不保证运行中的上下文实时更新。`handoff` 使用项目库。跨 worktree 或项目共用整个项目库仍须显式设置同一个绝对 `MEMORY_DIR`。
 
 标记 `CODEX_TEAM_CHILD=1` 的子进程不能执行 `add/correction`、`init`、`reindex` 或 `annotate --apply`。原文读取、本地检索和元数据预览仍可用；读取可能使用协调锁或派生缓存。这些是工具的防误写措施，无法阻止其它程序直接写文件，实际权限由系统和原生 CLI 决定。
 
@@ -156,6 +157,7 @@ JSON 包保留完整原文、原文件 SHA-256、项目根与记忆目录，不�
 | `MEMORY_RERANK_MODEL` | `BAAI/bge-reranker-v2-m3` |
 | `MEMORY_RERANK_SCALE` | `probability`；使用原始重排分的服务配置为 `logit` |
 | `MEMORY_DIR` | 默认项目 `memory/`；显式共享时设置绝对路径 |
+| `MEMORY_SHARED_DIR` | 跨项目共享库，默认 `~/.markdown-project-memory/shared`；可指定独立的绝对路径 |
 
 key 优先级为环境变量、项目 key 文件、用户 key 文件。文件中只写 key，不要提交到 Git。
 
@@ -218,6 +220,34 @@ python scripts/mem.py maintain --watch
 
 整理使用稳定的批次顺序，并在本地 SQLite 中单独缓存已完成的批次结果，包括没有可合并条目的批次。模型地址、模型名、提示词或批次内来源内容变化时才重算该批次。预览与自动写入共用结果，写入时仍核对原文哈希。缓存最多保存 512 个批次，压缩数据总量最多 1 MiB。运行结束会显示实际模型请求、命中批次和省下的请求数。需要重新判断时可以运行 `python scripts/mem.py maintain --now --refresh`。
 
+## 分层记忆摘要（brief / summarize）
+
+当项目记忆逐渐增多、新会话需要快速了解全局脉络时，可按 `scope` 生成只读派生的 L2/L3 分层导航摘要，保存在 `memory/.digests/` 中并随 Git 同步。它**不修改、不取代任何原始 Markdown**；中小型项目配合 `brief` + `search --mode local` + `show` 即可零嵌入模型完成日常记忆读写，嵌入与重排接口保留为大型库的可选增强。
+
+```sh
+# 预览分层摘要（复用 maintenance.json 模型配置，默认开启 L2 独立核对，不写盘）
+python scripts/mem.py summarize --preview
+
+# 校验通过后写入 memory/.digests/（未变化的 scope 命中本地缓存）
+python scripts/mem.py summarize --apply
+
+# 只更新单个 scope 并刷新总览 / 忽略缓存重算 / 跳过独立核对 / 调整并发线程数
+python scripts/mem.py summarize --scope memory-tooling --apply
+python scripts/mem.py summarize --apply --refresh
+python scripts/mem.py summarize --apply --no-review
+python scripts/mem.py summarize --apply --workers 3
+
+# 纯本地只读项目简报（子智能体可用；默认预算 4000 字符，无摘要时自动降级为 L1 分组摘要）
+python scripts/mem.py brief
+python scripts/mem.py brief --scope memory-tooling
+python scripts/mem.py brief --level scopes --max-chars 6000
+python scripts/mem.py brief --json
+```
+
+`brief` 会实时比对 `memory/.digests/manifest.json` 中的源文件哈希与当前有效 Markdown：老记忆展示压缩后的 L3/L2 导航摘要，摘要生成后新增或修改的记忆实时附带 L1 摘要，已过时或被更正的旧来源会明确标出跳转路径。
+
+如需在每晚 `maintain` 完成后自动增量更新摘要，可在 `memory/.maintenance.json` 中增加 `"summarize": true`（默认 `false`），跟随同一 `mode`（`preview` / `apply`）执行；如果只想每晚刷新分层摘要而不自动合并原始 `fact`/`howto`，可同时设置 `"consolidate": false`。
+
 ## 旧记忆整理与真实问题评测
 
 先检查缺少摘要、适用范围和依据的有效条目：
@@ -265,7 +295,23 @@ python scripts/mem.py eval tests/fixtures/project_queries.json --mode hybrid --r
 
 提交 `scripts/mem.py`、`AGENTS.md` 和 `memory/` 中的 Markdown。不要提交 `.index.sqlite`、WAL/SHM、`.write.lock` 或 key 文件；仓库已配置对应忽略规则。
 
-同一目录下的 agent 通过写锁协调 `add`。独立 worktree 或机器不会自动共享目录；应显式同步 Markdown，或配置共同可访问的绝对 `MEMORY_DIR`。运行中的 agent 仍需要重新检索才能读到新结论。共享写入不代表脚本自动解决 Git 合并冲突。
+同一目录下的 agent 通过写锁协调 `add`。不同 worktree 或机器要共用整个项目库时，可以显式同步 Markdown 或配置共同可访问的绝对 `MEMORY_DIR`。运行中的 agent 需要重新检索才能读到新结论。Git 合并冲突按项目原有流程解决。
+
+### 在多个项目中复用选定的记忆
+
+新版脚本默认搜索项目 `memory/` 和同一用户的 `~/.markdown-project-memory/shared`。可用 `MEMORY_SHARED_DIR` 指向另一独立绝对路径，让多个项目使用同一共享库。搜索结果用 `memory/` 和 `shared/` 前缀标明出处，两种引用都可以交给 `show`。
+
+```sh
+python scripts/mem.py search "Windows 路径规范" --mode local
+python scripts/mem.py search "Windows 路径规范" --library shared --mode local
+python scripts/mem.py search "项目部署" --library project
+python scripts/mem.py add --shared --type howto --title "Windows 路径排查" --summary "已验证的通用步骤" --body-file path-notes.md
+python scripts/mem.py reindex --shared --local
+```
+
+普通 `add` 始终写入项目库。将经过核对的通用结论放入共享库时使用 `add --shared`。更正也按库执行，更正共享条目需同时指定 `--shared` 和 `--supersedes "shared/…"`。`audit`、`annotate`、`outdated` 和 `reindex` 可用 `--shared` 切换到共享库。夜间 `maintain` 处理当前项目库。已安装旧版脚本的项目需更新后才能检索共享库。
+
+两库各有独立的索引。仅作本地检索时，Markdown 写入后即可查到。启用混合检索时可以运行 `reindex --shared` 生成共享向量，候选中的共享文本片段也可能发送给配置的重排服务。需要仅在本机检索时，可显式设置 `--mode local`。
 
 建议记忆提交使用 `memory:` 前缀。每月或记忆规模较大时运行 `python scripts/mem.py outdated` 检查待复核条目；它只列出建议，不会自动删除记忆。
 
